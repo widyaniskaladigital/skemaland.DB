@@ -1,0 +1,6 @@
+{
+  "name": "SkemaLens",
+  "description": "Aplikasi web ringan untuk membaca database SQL dan NoSQL dengan Query Builder visual, visualisasi data interaktif, diagram skema relasional, impor/ekspor, tema kustom, dan AI Co-Builder.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
