@@ -1,17 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   Braces,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
+  Code2,
+  Database,
+  Maximize2,
+  Minimize2,
   Pencil,
   Play,
   Plus,
   Save,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Table2,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import type {
@@ -28,6 +37,13 @@ import { buildSqlFromBuilder } from '../utils/sqlEngine';
 import { buildNoSqlFromBuilder, collectCollectionFields } from '../utils/nosqlEngine';
 import { buildDefaultNoSqlValue } from '../utils/schemaMutations';
 import { flattenObjectForTable } from '../utils/schemaHelpers';
+import {
+  formatDatabaseQuery,
+  getDialectProfile,
+  getSmartDialectSnippets,
+  type QueryDiagnostic,
+} from '../utils/monacoAutocomplete';
+import { MonacoQueryEditor, type MonacoQueryEditorHandle } from './MonacoQueryEditor';
 
 interface QueryWorkspaceProps {
   project: DatabaseProject;
@@ -40,6 +56,7 @@ interface QueryWorkspaceProps {
   onGoToVisualize: () => void;
   onMutateSqlSchema?: (payload: SqlSchemaMutationPayload) => Promise<{ ok: boolean; message: string }>;
   onMutateNoSqlSchema?: (payload: NoSqlSchemaMutationPayload) => Promise<{ ok: boolean; message: string }>;
+  isDark?: boolean;
 }
 
 interface SqlFieldDraft {
@@ -165,10 +182,25 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({
   onGoToVisualize,
   onMutateSqlSchema,
   onMutateNoSqlSchema,
+  isDark,
 }) => {
+  const monacoRef = useRef<MonacoQueryEditorHandle | null>(null);
   const [builderOpen, setBuilderOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true,
   );
+  const [editorExpanded, setEditorExpanded] = useState(false);
+  const [snippetsOpen, setSnippetsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<QueryDiagnostic[]>([]);
+  const [queryHistory, setQueryHistory] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`skemalens_query_history_${project.id}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.slice(0, 15) : [];
+    } catch {
+      return [];
+    }
+  });
   const [resultFilter, setResultFilter] = useState('');
   const [recordFeedback, setRecordFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmDeleteRowIdx, setConfirmDeleteRowIdx] = useState<number | null>(null);
@@ -183,6 +215,40 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({
   const [nosqlDocDraft, setNosqlDocDraft] = useState('');
   const [recordSaving, setRecordSaving] = useState(false);
   const [recordModalError, setRecordModalError] = useState<string | null>(null);
+
+  const dialectProfile = useMemo(
+    () => getDialectProfile(project.engine, project.mode),
+    [project.engine, project.mode],
+  );
+  const smartSnippets = useMemo(() => getSmartDialectSnippets(project), [project]);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(`skemalens_query_history_${project.id}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setQueryHistory(Array.isArray(parsed) ? parsed.slice(0, 15) : []);
+    } catch {
+      setQueryHistory([]);
+    }
+    setSnippetsOpen(false);
+    setHistoryOpen(false);
+  }, [project.id]);
+
+  const recordQueryAndRun = (override?: string) => {
+    const raw = (override ?? monacoRef.current?.getRunnableQuery() ?? queryText).trim();
+    if (raw) {
+      setQueryHistory((prev) => {
+        const next = [raw, ...prev.filter((item) => item !== raw)].slice(0, 15);
+        try {
+          localStorage.setItem(`skemalens_query_history_${project.id}`, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+    }
+    onRunQuery(raw || undefined);
+  };
 
   // SQL Builder State
   const firstTable = project.tables[0]?.name || '';
@@ -270,7 +336,7 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({
 
   const handleSelectStarter = (query: string) => {
     onChangeQueryText(query);
-    onRunQuery(query);
+    recordQueryAndRun(query);
   };
 
   // Determine editable target table / collection from active query
@@ -1181,34 +1247,252 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({
         </section>
       )}
 
-      {/* Code / Query Editor */}
+      {/* Monaco Smart Query Editor */}
       <section
         aria-label="Editor Query"
-        className="rounded-xl border overflow-hidden shrink-0"
+        className="rounded-xl border shrink-0 relative"
         style={{
           backgroundColor: 'var(--surface-panel)',
           borderColor: 'var(--border-hairline)',
         }}
       >
         <div
-          className="flex items-center justify-between gap-3 px-4 py-2.5 border-b"
+          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b rounded-t-xl"
           style={{
             backgroundColor: 'var(--surface-subtle)',
             borderColor: 'var(--border-hairline)',
           }}
         >
-          <span className="text-xs font-semibold" style={{ color: 'var(--text-secondary)' }}>
-            {project.mode === 'sql' ? 'Editor SQL' : 'Editor Query NoSQL (JSON)'}
-          </span>
-          <div className="flex items-center gap-2">
-            <span className="hidden sm:inline text-[11px]" style={{ color: 'var(--text-muted)' }}>
-              Ctrl + Enter untuk jalankan
+          <div className="flex items-center gap-2 min-w-0">
+            <Code2 className="w-4 h-4 shrink-0" style={{ color: 'var(--accent-primary)' }} />
+            <span className="text-xs font-bold whitespace-nowrap" style={{ color: 'var(--text-primary)' }}>
+              {dialectProfile.label}
             </span>
+            <span aria-hidden="true" style={{ color: 'var(--text-muted)' }}>
+              ·
+            </span>
+            <span
+              className="inline-flex items-center gap-1 text-[11px] font-medium truncate max-w-[180px]"
+              style={{ color: 'var(--text-secondary)' }}
+              title={dialectProfile.notes}
+            >
+              <Database className="w-3 h-3 shrink-0" style={{ color: 'var(--text-muted)' }} />
+              <span className="truncate">{project.activeDatabase || project.name}</span>
+            </span>
+            <span
+              className="hidden sm:inline text-[11px] tabular-nums"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              ({project.mode === 'sql'
+                ? `${project.tables.length} tabel`
+                : `${project.collections.length} koleksi`}
+              )
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Smart Snippets Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setSnippetsOpen((o) => !o);
+                  setHistoryOpen(false);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors hover:opacity-85 cursor-pointer"
+                style={{
+                  backgroundColor: snippetsOpen ? 'var(--accent-soft)' : 'var(--surface-panel)',
+                  borderColor: snippetsOpen ? 'var(--accent-primary)' : 'var(--border-hairline)',
+                  color: snippetsOpen ? 'var(--accent-text)' : 'var(--text-secondary)',
+                }}
+                title="Sisipkan template query sesuai driver & skema aktif"
+              >
+                <Sparkles className="w-3 h-3" />
+                <span>Snippet</span>
+                <ChevronDown className="w-3 h-3" />
+              </button>
+              {snippetsOpen && (
+                <div
+                  className="absolute right-0 mt-1.5 w-80 max-h-72 overflow-y-auto rounded-xl border shadow-xl z-30 p-1.5 space-y-1"
+                  style={{
+                    backgroundColor: 'var(--surface-panel)',
+                    borderColor: 'var(--border-hairline)',
+                  }}
+                >
+                  <div
+                    className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wide"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    Template Pintar ({dialectProfile.label})
+                  </div>
+                  {smartSnippets.map((sn) => (
+                    <button
+                      key={sn.id}
+                      type="button"
+                      onClick={() => {
+                        onChangeQueryText(sn.code);
+                        setSnippetsOpen(false);
+                        monacoRef.current?.focus();
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-slate-500/10 transition-colors cursor-pointer"
+                    >
+                      <div className="text-xs font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {sn.label}
+                      </div>
+                      <div className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                        {sn.description}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Query History Dropdown */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setHistoryOpen((o) => !o);
+                  setSnippetsOpen(false);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors hover:opacity-85 cursor-pointer"
+                style={{
+                  backgroundColor: historyOpen ? 'var(--accent-soft)' : 'var(--surface-panel)',
+                  borderColor: historyOpen ? 'var(--accent-primary)' : 'var(--border-hairline)',
+                  color: historyOpen ? 'var(--accent-text)' : 'var(--text-secondary)',
+                }}
+                title="Riwayat query yang baru dijalankan"
+              >
+                <Clock className="w-3 h-3" />
+                <span className="hidden sm:inline">Riwayat</span>
+                {queryHistory.length > 0 && (
+                  <span className="text-[10px] tabular-nums opacity-75">({queryHistory.length})</span>
+                )}
+              </button>
+              {historyOpen && (
+                <div
+                  className="absolute right-0 mt-1.5 w-80 max-h-72 overflow-y-auto rounded-xl border shadow-xl z-30 p-1.5 space-y-1"
+                  style={{
+                    backgroundColor: 'var(--surface-panel)',
+                    borderColor: 'var(--border-hairline)',
+                  }}
+                >
+                  <div className="flex items-center justify-between px-2 py-1">
+                    <span
+                      className="text-[10px] font-semibold uppercase tracking-wide"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Riwayat Query
+                    </span>
+                    {queryHistory.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQueryHistory([]);
+                          try {
+                            localStorage.removeItem(`skemalens_query_history_${project.id}`);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className="text-[10px] hover:underline cursor-pointer"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        Bersihkan
+                      </button>
+                    )}
+                  </div>
+                  {queryHistory.length === 0 ? (
+                    <div className="px-2.5 py-3 text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                      Belum ada riwayat query dijalankan di database ini.
+                    </div>
+                  ) : (
+                    queryHistory.map((hist, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => {
+                          onChangeQueryText(hist);
+                          setHistoryOpen(false);
+                          monacoRef.current?.focus();
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-slate-500/10 transition-colors cursor-pointer"
+                      >
+                        <pre
+                          className="text-[11px] font-mono-tabular whitespace-pre-wrap line-clamp-2"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          {hist}
+                        </pre>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Format Query */}
             <button
               type="button"
-              onClick={() => onRunQuery()}
+              onClick={() => {
+                onChangeQueryText(formatDatabaseQuery(project, queryText));
+                monacoRef.current?.focus();
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors hover:opacity-85 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--surface-panel)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+              title="Rapikan format SQL / JSON"
+            >
+              <Wand2 className="w-3 h-3" />
+              <span className="hidden md:inline">Format</span>
+            </button>
+
+            {/* Trigger Autocomplete */}
+            <button
+              type="button"
+              onClick={() => monacoRef.current?.triggerAutocomplete()}
+              className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium rounded-lg border transition-colors hover:opacity-85 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--surface-panel)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+              title="Tampilkan saran Auto-Complete (Ctrl+Space)"
+            >
+              <span>Ctrl+Space</span>
+            </button>
+
+            {/* Expand/Collapse Editor */}
+            <button
+              type="button"
+              onClick={() => setEditorExpanded((e) => !e)}
+              aria-label={editorExpanded ? 'Perkecil editor' : 'Perbesar editor'}
+              title={editorExpanded ? 'Perkecil tinggi editor' : 'Perbesar tinggi editor'}
+              className="p-1.5 rounded-lg border transition-colors hover:opacity-85 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--surface-panel)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              {editorExpanded ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+
+            {/* Run Query (supports highlighted selection) */}
+            <button
+              type="button"
+              onClick={() => recordQueryAndRun()}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white rounded-lg transition-opacity hover:opacity-90 whitespace-nowrap shrink-0 cursor-pointer"
               style={{ backgroundColor: 'var(--accent-primary)' }}
+              title="Jalankan query atau teks yang diblok (Ctrl+Enter)"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
               <span>Jalankan Query</span>
@@ -1216,29 +1500,55 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({
           </div>
         </div>
 
-        <textarea
+        <MonacoQueryEditor
+          ref={monacoRef}
+          project={project}
           value={queryText}
-          onChange={(e) => onChangeQueryText(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-              e.preventDefault();
-              onRunQuery();
-            }
-          }}
-          rows={5}
-          spellCheck={false}
-          aria-label="Input query SQL atau NoSQL"
-          placeholder={
-            project.mode === 'sql'
-              ? 'SELECT * FROM customers LIMIT 20;'
-              : '{"collection": "events", "filter": {}, "limit": 20}'
-          }
-          className="w-full min-h-[116px] p-4 text-xs sm:text-sm font-mono-tabular resize-y outline-none leading-relaxed"
-          style={{
-            backgroundColor: 'var(--surface-panel)',
-            color: 'var(--text-primary)',
-          }}
+          onChange={onChangeQueryText}
+          onRunQuery={(q) => recordQueryAndRun(q)}
+          onDiagnosticsChange={setDiagnostics}
+          isDark={isDark}
+          height={editorExpanded ? 320 : 200}
         />
+
+        {/* Smart DB Manager Status & Diagnostics Footer */}
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 border-t rounded-b-xl text-[11px]"
+          style={{
+            backgroundColor: 'var(--surface-subtle)',
+            borderColor: 'var(--border-hairline)',
+            color: 'var(--text-muted)',
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {diagnostics.length === 0 ? (
+              <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">
+                  Autocomplete aktif untuk {dialectProfile.label} ({project.activeDatabase || project.name})
+                </span>
+              </span>
+            ) : (
+              <span
+                className={`inline-flex items-center gap-1.5 font-medium ${
+                  diagnostics.some((d) => d.severity === 'error')
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{diagnostics[0].message}</span>
+                {diagnostics.length > 1 && (
+                  <span className="opacity-75 shrink-0">(+{diagnostics.length - 1} lainnya)</span>
+                )}
+              </span>
+            )}
+          </div>
+
+          <span className="hidden md:inline shrink-0">
+            Hover tabel/kolom untuk detail · Blok query lalu Ctrl+Enter untuk jalankan sebagian
+          </span>
+        </div>
       </section>
 
       {/* Results Section */}
