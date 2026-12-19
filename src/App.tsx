@@ -1844,6 +1844,7 @@ export function App() {
                   onGoToVisualize={() => setActiveTab('visualize')}
                   onMutateSqlSchema={handleMutateSqlSchema}
                   onMutateNoSqlSchema={handleMutateNoSqlSchema}
+                  isDark={theme.mode === 'dark'}
                 />
               )}
 
