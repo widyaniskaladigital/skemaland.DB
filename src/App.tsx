@@ -128,8 +128,11 @@ function loadInitialAiConfig(): AiProviderConfig {
   }
   return {
     provider: 'gemini',
-    model: 'gemini-4-hydrogen',
+    model: 'gemini-helium',
     temperature: 0.5,
+    thinkingLevel: 'medium',
+    maxTokens: 2048,
+    timeoutSec: 45,
     responseLanguage: 'auto',
   };
 }

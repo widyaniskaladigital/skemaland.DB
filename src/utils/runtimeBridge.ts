@@ -87,6 +87,14 @@ async function dispatchToTauri(url: string, init?: RequestInit): Promise<Respons
     if (pathname === '/api/db/scripts' && method === 'POST') {
       return jsonResponse(await invoke('db_mutate_script', body));
     }
+    if (pathname === '/api/ai/status' && method === 'GET') {
+      return jsonResponse({
+        geminiConfigured: false,
+        customKeyConfigured: false,
+        defaultGeminiModel: 'gemini-helium',
+        recommendedGeminiModels: ['gemini-helium', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite'],
+      });
+    }
     if (pathname === '/api/ai/assist' && method === 'POST') {
       return jsonResponse(await invoke('ai_assist', { request: body }));
     }

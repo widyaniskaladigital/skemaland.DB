@@ -34,22 +34,77 @@ const PORT = Number(process.env.PORT || 3000);
 const app = express();
 app.use(express.json({ limit: '15mb' }));
 
-function createAiClient() {
+const DEFAULT_GEMINI_MODEL = 'gemini-helium';
+
+const RECOMMENDED_GEMINI_MODELS = [
+  'gemini-helium',
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+];
+
+const SAFE_MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._:/-]{0,120}$/i;
+
+function validateSafeHttpUrl(rawUrl: string): URL {
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    throw new Error('Base URL provider AI tidak valid.');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('Base URL provider AI harus menggunakan HTTP atau HTTPS.');
+  }
+  return parsedUrl;
+}
+
+function resolveGeminiModel(requested?: string): string {
+  const candidate = (requested || '').trim();
+  if (!candidate) return DEFAULT_GEMINI_MODEL;
+  if (SAFE_MODEL_SLUG_RE.test(candidate)) return candidate;
+  return DEFAULT_GEMINI_MODEL;
+}
+
+function resolveCustomProviderApiKey(baseUrl: string): string | undefined {
+  const host = baseUrl.toLowerCase();
+  if (host.includes('openrouter.ai') && process.env.OPENROUTER_API_KEY) {
+    return process.env.OPENROUTER_API_KEY;
+  }
+  if (host.includes('api.groq.com') && process.env.GROQ_API_KEY) {
+    return process.env.GROQ_API_KEY;
+  }
+  if (host.includes('api.deepseek.com') && process.env.DEEPSEEK_API_KEY) {
+    return process.env.DEEPSEEK_API_KEY;
+  }
+  if (host.includes('api.openai.com') && process.env.OPENAI_API_KEY) {
+    return process.env.OPENAI_API_KEY;
+  }
+  return (
+    process.env.AI_PROVIDER_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    process.env.OPENROUTER_API_KEY ||
+    process.env.GROQ_API_KEY ||
+    process.env.DEEPSEEK_API_KEY
+  );
+}
+
+function createAiClient(customBaseUrl?: string) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
+  const httpOptions: { headers: Record<string, string>; baseUrl?: string } = {
+    headers: { 'User-Agent': 'aistudio-build' },
+  };
+  const trimmedBase = (customBaseUrl || '').trim();
+  if (trimmedBase) {
+    validateSafeHttpUrl(trimmedBase);
+    httpOptions.baseUrl = trimmedBase.replace(/\/+$/, '');
+  }
   return new GoogleGenAI({
     apiKey,
-    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    httpOptions,
   });
 }
-
-const ALLOWED_GEMINI_MODELS = new Set([
-  'gemini-4-hydrogen',
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-]);
 
 function extractJsonObject(raw: string): Record<string, unknown> {
   const trimmed = raw.trim();
@@ -78,45 +133,57 @@ async function runAiStructuredCompletion(params: {
     typeof params.aiConfig?.temperature === 'number'
       ? Math.min(1, Math.max(0, params.aiConfig.temperature))
       : 0.5;
+  const maxTokens =
+    typeof params.aiConfig?.maxTokens === 'number' && Number.isFinite(params.aiConfig.maxTokens)
+      ? Math.min(16384, Math.max(128, Math.round(params.aiConfig.maxTokens)))
+      : undefined;
+  const timeoutMs =
+    typeof params.aiConfig?.timeoutSec === 'number' && Number.isFinite(params.aiConfig.timeoutSec)
+      ? Math.min(120, Math.max(5, Math.round(params.aiConfig.timeoutSec))) * 1000
+      : 45_000;
+  const customPrompt =
+    typeof params.aiConfig?.systemPrompt === 'string' && params.aiConfig.systemPrompt.trim()
+      ? `\n\nInstruksi tambahan pengguna:\n${params.aiConfig.systemPrompt.trim().slice(0, 2000)}`
+      : '';
   const langSuffix =
     params.aiConfig?.responseLanguage && params.aiConfig.responseLanguage !== 'auto'
       ? ` Gunakan bahasa "${params.aiConfig.responseLanguage}" untuk seluruh penjelasan.`
       : '';
-  const systemInstruction = `${params.systemInstruction}${langSuffix}`;
+  const systemInstruction = `${params.systemInstruction}${langSuffix}${customPrompt}`;
 
   if (provider === 'ollama' || provider === 'openai_compat') {
     const rawUrl = (params.aiConfig?.baseUrl || 'http://localhost:11434/v1').trim();
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(rawUrl);
-    } catch {
-      throw new Error('Base URL provider AI tidak valid.');
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-      throw new Error('Base URL provider AI harus menggunakan HTTP atau HTTPS.');
-    }
+    validateSafeHttpUrl(rawUrl);
     const base = rawUrl.replace(/\/+$/, '');
+    const rawPath = (params.aiConfig?.endpointPath || '/chat/completions').trim();
+    const safePath = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
     const model = (params.aiConfig?.model || 'qwen2.5-coder').trim();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const envApiKey = process.env.AI_PROVIDER_API_KEY;
+    const envApiKey = resolveCustomProviderApiKey(base);
     if (envApiKey) {
       headers.Authorization = `Bearer ${envApiKey}`;
     }
 
-    const resp = await fetch(`${base}/chat/completions`, {
+    const bodyPayload: Record<string, unknown> = {
+      model,
+      temperature,
+      messages: [
+        {
+          role: 'system',
+          content: `${systemInstruction}\n\nKelompokkan output HANYA sebagai JSON valid sesuai skema berikut:\n${JSON.stringify(params.responseSchema)}`,
+        },
+        { role: 'user', content: params.userInput },
+      ],
+    };
+    if (maxTokens) {
+      bodyPayload.max_tokens = maxTokens;
+    }
+
+    const resp = await fetch(`${base}${safePath}`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model,
-        temperature,
-        messages: [
-          {
-            role: 'system',
-            content: `${systemInstruction}\n\nKelompokkan output HANYA sebagai JSON valid sesuai skema berikut:\n${JSON.stringify(params.responseSchema)}`,
-          },
-          { role: 'user', content: params.userInput },
-        ],
-      }),
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify(bodyPayload),
     });
 
     const data = (await resp.json().catch(() => ({}))) as {
@@ -132,22 +199,40 @@ async function runAiStructuredCompletion(params: {
     return extractJsonObject(content);
   }
 
-  const ai = createAiClient();
+  const ai = createAiClient(params.aiConfig?.baseUrl);
   if (!ai) {
     throw new Error(
       'GEMINI_API_KEY belum tersedia di server. Silakan atur GEMINI_API_KEY di panel Settings > Secrets untuk mengaktifkan AI Co-Builder.',
     );
   }
 
-  const model = ALLOWED_GEMINI_MODELS.has(params.aiConfig?.model || '')
-    ? String(params.aiConfig?.model)
-    : 'gemini-4-hydrogen';
+  const model = resolveGeminiModel(params.aiConfig?.model);
+  const thinkingLevelRaw = params.aiConfig?.thinkingLevel;
+  const supportsMinimal = model === 'gemini-helium' || model === 'gemini-3.5-flash-lite';
+  const isGemini4OrHelium =
+    model === 'gemini-helium' ||
+    model.startsWith('gemini-4-');
+
+  const generationConfig: Record<string, unknown> = {};
+  if (isGemini4OrHelium) {
+    if (
+      thinkingLevelRaw === 'low' ||
+      thinkingLevelRaw === 'medium' ||
+      thinkingLevelRaw === 'high'
+    ) {
+      generationConfig.thinking_level = thinkingLevelRaw;
+    } else if (thinkingLevelRaw === 'minimal' && supportsMinimal) {
+      generationConfig.thinking_level = 'minimal';
+    }
+  } else if (typeof temperature === 'number') {
+    generationConfig.temperature = temperature;
+  }
 
   const interaction = await ai.interactions.create({
     model,
     input: params.userInput,
     system_instruction: systemInstruction,
-    generation_config: { temperature },
+    ...(Object.keys(generationConfig).length > 0 ? { generation_config: generationConfig } : {}),
     store: false,
     response_format: {
       type: 'text',
@@ -158,6 +243,127 @@ async function runAiStructuredCompletion(params: {
 
   return JSON.parse(interaction.output_text || '{}') as Record<string, unknown>;
 }
+
+// --- AI Provider Status & Connection Test Routes (Never expose secrets) ---
+
+app.get('/api/ai/status', (_req, res) => {
+  const geminiConfigured = Boolean(
+    process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY',
+  );
+  const customKeys = {
+    generic: Boolean(process.env.AI_PROVIDER_API_KEY),
+    openai: Boolean(process.env.OPENAI_API_KEY),
+    openrouter: Boolean(process.env.OPENROUTER_API_KEY),
+    groq: Boolean(process.env.GROQ_API_KEY),
+    deepseek: Boolean(process.env.DEEPSEEK_API_KEY),
+  };
+  res.json({
+    geminiConfigured,
+    customKeyConfigured: Object.values(customKeys).some(Boolean),
+    customKeys,
+    defaultGeminiModel: DEFAULT_GEMINI_MODEL,
+    recommendedGeminiModels: RECOMMENDED_GEMINI_MODELS,
+  });
+});
+
+app.post('/api/ai/test', async (req, res) => {
+  const start = performance.now();
+  try {
+    const { aiConfig } = (req.body || {}) as { aiConfig?: Partial<AiProviderConfig> };
+    const provider = aiConfig?.provider || 'gemini';
+    const timeoutMs =
+      typeof aiConfig?.timeoutSec === 'number' && Number.isFinite(aiConfig.timeoutSec)
+        ? Math.min(60, Math.max(5, Math.round(aiConfig.timeoutSec))) * 1000
+        : 20_000;
+
+    if (provider === 'gemini') {
+      const ai = createAiClient(aiConfig?.baseUrl);
+      if (!ai) {
+        res.status(503).json({
+          ok: false,
+          provider: 'gemini',
+          message: 'GEMINI_API_KEY belum diatur di environment / Secrets server.',
+        });
+        return;
+      }
+      const model = resolveGeminiModel(aiConfig?.model);
+      const isMinimalOk = model === 'gemini-helium' || model === 'gemini-3.5-flash-lite';
+      await ai.interactions.create({
+        model,
+        input: 'Balas dengan satu kata: OK',
+        ...(isMinimalOk ? { generation_config: { thinking_level: 'minimal' } } : {}),
+        store: false,
+      });
+      res.json({
+        ok: true,
+        provider: 'gemini',
+        model,
+        latencyMs: Math.round(performance.now() - start),
+        message: `Terhubung ke Google Gemini (${model}).`,
+      });
+      return;
+    }
+
+    const rawUrl = (aiConfig?.baseUrl || 'http://localhost:11434/v1').trim();
+    validateSafeHttpUrl(rawUrl);
+    const base = rawUrl.replace(/\/+$/, '');
+    const headers: Record<string, string> = {};
+    const envApiKey = resolveCustomProviderApiKey(base);
+    if (envApiKey) {
+      headers.Authorization = `Bearer ${envApiKey}`;
+    }
+
+    const modelsResp = await fetch(`${base}/models`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!modelsResp.ok) {
+      res.status(modelsResp.status === 401 || modelsResp.status === 403 ? 401 : 502).json({
+        ok: false,
+        provider,
+        latencyMs: Math.round(performance.now() - start),
+        message: `Server merespons status HTTP ${modelsResp.status}. Periksa Base URL atau key environment server.`,
+      });
+      return;
+    }
+
+    const payload = (await modelsResp.json().catch(() => ({}))) as {
+      data?: { id?: string }[];
+      models?: { name?: string; model?: string }[];
+    };
+    const availableModels = Array.from(
+      new Set([
+        ...(Array.isArray(payload.data) ? payload.data.map((m) => String(m.id || '')).filter(Boolean) : []),
+        ...(Array.isArray(payload.models)
+          ? payload.models.map((m) => String(m.name || m.model || '')).filter(Boolean)
+          : []),
+      ]),
+    ).slice(0, 24);
+
+    res.json({
+      ok: true,
+      provider,
+      model: (aiConfig?.model || '').trim() || availableModels[0] || '',
+      latencyMs: Math.round(performance.now() - start),
+      availableModels,
+      message:
+        availableModels.length > 0
+          ? `Terhubung! Ditemukan ${availableModels.length} model siap pakai.`
+          : 'Endpoint aktif dan merespons dengan baik.',
+    });
+  } catch (err) {
+    res.status(502).json({
+      ok: false,
+      latencyMs: Math.round(performance.now() - start),
+      message:
+        err instanceof Error
+          ? err.message
+          : 'Gagal terhubung ke endpoint provider AI.',
+    });
+  }
+});
 
 // --- On-Demand Database Driver Registry Routes ---
 

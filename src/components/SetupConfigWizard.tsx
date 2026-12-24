@@ -1,15 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   Bot,
   Check,
+  CheckCircle2,
   Database,
   Flame,
   Globe,
   Image as ImageIcon,
   Info,
+  Loader2,
   Moon,
   Palette,
   Play,
+  PlugZap,
   RotateCcw,
   Settings,
   ShieldCheck,
@@ -23,6 +27,7 @@ import {
 import type {
   AiProviderConfig,
   AiProviderId,
+  AiThinkingLevel,
   AppLanguage,
   ThemeAnimationSpeed,
   ThemeAnimationStyle,
@@ -32,6 +37,7 @@ import type {
   ThemePreset,
 } from '../types/db';
 import { LANGUAGE_OPTIONS, t } from '../utils/i18n';
+import { apiFetch } from '../utils/runtimeBridge';
 import { getBackdropStyle } from './InteractiveThemeLayer';
 
 interface SetupConfigWizardProps {
@@ -139,12 +145,68 @@ const PRESET_COLORS: Record<
 };
 
 const GEMINI_MODELS = [
-  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Default)' },
-  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Cepat)' },
-  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Analisis Mendalam)' },
+  { id: 'gemini-helium', label: 'Gemini Helium (Default · Cepat)' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (Seimbang)' },
+  { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (Hemat)' },
 ];
 
-const LOCAL_MODEL_SUGGESTIONS = ['qwen2.5-coder', 'llama3.2', 'deepseek-coder-v2', 'gpt-4o-mini'];
+const OLLAMA_MODEL_SUGGESTIONS = [
+  'qwen2.5-coder',
+  'llama3.2',
+  'deepseek-coder-v2',
+  'gemma3',
+  'mistral',
+];
+
+const OPENAI_COMPAT_PRESETS = [
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    model: 'google/gemini-2.5-flash',
+    envHint: 'OPENROUTER_API_KEY',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'llama-3.3-70b-versatile',
+    envHint: 'GROQ_API_KEY',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    envHint: 'DEEPSEEK_API_KEY',
+  },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio',
+    baseUrl: 'http://localhost:1234/v1',
+    model: 'local-model',
+    envHint: 'Tidak wajib',
+  },
+  {
+    id: 'vllm',
+    label: 'vLLM',
+    baseUrl: 'http://localhost:8000/v1',
+    model: 'Qwen/Qwen2.5-Coder-7B-Instruct',
+    envHint: 'AI_PROVIDER_API_KEY',
+  },
+];
+
+interface AiServerStatus {
+  geminiConfigured: boolean;
+  customKeyConfigured: boolean;
+}
+
+interface AiTestResult {
+  ok: boolean;
+  message: string;
+  latencyMs?: number;
+  availableModels?: string[];
+}
 
 export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
   isOpen,
@@ -158,12 +220,40 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
   const [draftLang, setDraftLang] = useState<AppLanguage>(language);
   const [draftTheme, setDraftTheme] = useState<ThemeConfig>(theme);
   const [draftAi, setDraftAi] = useState<AiProviderConfig>(aiConfig);
+  const [customGeminiModel, setCustomGeminiModel] = useState(
+    () => aiConfig.provider === 'gemini' && !GEMINI_MODELS.some((m) => m.id === aiConfig.model),
+  );
+  const [aiStatus, setAiStatus] = useState<AiServerStatus | null>(null);
+  const [testingAi, setTestingAi] = useState(false);
+  const [aiTestResult, setAiTestResult] = useState<AiTestResult | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setDraftLang(language);
     setDraftTheme(theme);
     setDraftAi(aiConfig);
+    setCustomGeminiModel(
+      aiConfig.provider === 'gemini' && !GEMINI_MODELS.some((m) => m.id === aiConfig.model),
+    );
+    setAiTestResult(null);
+
+    let cancelled = false;
+    apiFetch('/api/ai/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.geminiConfigured === 'boolean') {
+          setAiStatus({
+            geminiConfigured: data.geminiConfigured,
+            customKeyConfigured: Boolean(data.customKeyConfigured),
+          });
+        }
+      })
+      .catch(() => {
+        // ignore status probe failures
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, language, theme, aiConfig]);
 
   const handleBgUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -242,28 +332,74 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
   const isCompact = draftTheme.density === 'compact';
 
   const handleProviderChange = (provider: AiProviderId) => {
+    setAiTestResult(null);
     if (provider === 'gemini') {
+      setCustomGeminiModel(false);
       setDraftAi({
         ...draftAi,
         provider,
+        baseUrl: undefined,
+        endpointPath: undefined,
         model: GEMINI_MODELS.some((m) => m.id === draftAi.model)
           ? draftAi.model
-          : 'gemini-4-hydrogen',
+          : 'gemini-helium',
+        thinkingLevel: draftAi.thinkingLevel || 'medium',
       });
     } else if (provider === 'ollama') {
       setDraftAi({
         ...draftAi,
         provider,
-        baseUrl: draftAi.baseUrl || 'http://localhost:11434/v1',
-        model: GEMINI_MODELS.some((m) => m.id === draftAi.model) ? 'qwen2.5-coder' : draftAi.model,
+        baseUrl:
+          draftAi.baseUrl && draftAi.baseUrl.includes('11434')
+            ? draftAi.baseUrl
+            : 'http://localhost:11434/v1',
+        endpointPath: draftAi.endpointPath || '/chat/completions',
+        model: GEMINI_MODELS.some((m) => m.id === draftAi.model)
+          ? 'qwen2.5-coder'
+          : draftAi.model,
       });
     } else {
       setDraftAi({
         ...draftAi,
         provider,
-        baseUrl: draftAi.baseUrl || 'http://localhost:8000/v1',
-        model: GEMINI_MODELS.some((m) => m.id === draftAi.model) ? 'gpt-4o-mini' : draftAi.model,
+        baseUrl:
+          draftAi.baseUrl && !draftAi.baseUrl.includes('11434')
+            ? draftAi.baseUrl
+            : 'https://openrouter.ai/api/v1',
+        endpointPath: draftAi.endpointPath || '/chat/completions',
+        model: GEMINI_MODELS.some((m) => m.id === draftAi.model)
+          ? 'google/gemini-2.5-flash'
+          : draftAi.model,
       });
+    }
+  };
+
+  const handleTestAiConnection = async () => {
+    setTestingAi(true);
+    setAiTestResult(null);
+    try {
+      const res = await apiFetch('/api/ai/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ aiConfig: draftAi }),
+      });
+      const data = (await res.json().catch(() => ({}))) as AiTestResult & { error?: string };
+      setAiTestResult({
+        ok: Boolean(res.ok && data.ok),
+        message:
+          data.message ||
+          data.error ||
+          (res.ok ? 'Koneksi berhasil.' : `Status HTTP ${res.status}`),
+        latencyMs: data.latencyMs,
+        availableModels: Array.isArray(data.availableModels) ? data.availableModels : undefined,
+      });
+    } catch (err) {
+      setAiTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Gagal menghubungi server.',
+      });
+    } finally {
+      setTestingAi(false);
     }
   };
 
@@ -1045,15 +1181,40 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
           )}
 
           {activeTab === 'ai' && (
-            <div className="max-w-2xl space-y-5">
+            <div className="max-w-3xl space-y-5">
               {/* Provider Selection */}
               <div className="space-y-2">
-                <span
-                  className="block text-xs font-semibold"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  Pilih Provider AI
-                </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className="block text-xs font-semibold"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Pilih Provider AI
+                  </span>
+                  {aiStatus && (
+                    <span className="text-[11px] flex items-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          (draftAi.provider === 'gemini'
+                            ? aiStatus.geminiConfigured
+                            : aiStatus.customKeyConfigured)
+                            ? 'bg-emerald-500'
+                            : 'bg-amber-500'
+                        }`}
+                      />
+                      <span>
+                        {draftAi.provider === 'gemini'
+                          ? aiStatus.geminiConfigured
+                            ? 'Server Gemini siap (GEMINI_API_KEY aktif)'
+                            : 'GEMINI_API_KEY belum diset di server'
+                          : aiStatus.customKeyConfigured
+                            ? 'Key provider kustom terdeteksi di server'
+                            : 'Mode lokal / tanpa Bearer key'}
+                      </span>
+                    </span>
+                  )}
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {(
                     [
@@ -1070,7 +1231,7 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
                       {
                         id: 'openai_compat',
                         title: 'OpenAI-Compatible',
-                        desc: 'vLLM / LM Studio / Proxy kustom',
+                        desc: 'OpenRouter / Groq / DeepSeek / LM Studio / vLLM',
                       },
                     ] as const
                   ).map((p) => {
@@ -1115,17 +1276,73 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
                 </div>
               </div>
 
-              {/* Model & Endpoint */}
+              {/* Quick Presets for OpenAI-compatible */}
+              {draftAi.provider === 'openai_compat' && (
+                <div className="space-y-1.5">
+                  <span className="block text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>
+                    Preset Cepat Provider OpenAI-Compatible
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {OPENAI_COMPAT_PRESETS.map((preset) => {
+                      const active = draftAi.baseUrl === preset.baseUrl;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => {
+                            setAiTestResult(null);
+                            setDraftAi({
+                              ...draftAi,
+                              baseUrl: preset.baseUrl,
+                              endpointPath: '/chat/completions',
+                              model: preset.model,
+                            });
+                          }}
+                          title={`Env key server: ${preset.envHint}`}
+                          className="px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors"
+                          style={{
+                            backgroundColor: active ? 'var(--accent-soft)' : 'var(--surface-subtle)',
+                            borderColor: active ? 'var(--accent-primary)' : 'var(--border-hairline)',
+                            color: active ? 'var(--accent-text)' : 'var(--text-secondary)',
+                          }}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Model & Base URL / Endpoint */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <label
-                    htmlFor="ai-model-field"
-                    className="block text-xs font-semibold"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Model AI
-                  </label>
-                  {draftAi.provider === 'gemini' ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="ai-model-field"
+                      className="block text-xs font-semibold"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Model AI
+                    </label>
+                    {draftAi.provider === 'gemini' && (
+                      <label className="inline-flex items-center gap-1 text-[10px] cursor-pointer" style={{ color: 'var(--text-muted)' }}>
+                        <input
+                          type="checkbox"
+                          checked={customGeminiModel}
+                          onChange={(e) => {
+                            setCustomGeminiModel(e.target.checked);
+                            if (!e.target.checked && !GEMINI_MODELS.some((m) => m.id === draftAi.model)) {
+                              setDraftAi({ ...draftAi, model: 'gemini-helium' });
+                            }
+                          }}
+                        />
+                        <span>Model kustom</span>
+                      </label>
+                    )}
+                  </div>
+
+                  {draftAi.provider === 'gemini' && !customGeminiModel ? (
                     <select
                       id="ai-model-field"
                       value={draftAi.model}
@@ -1150,7 +1367,11 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
                         type="text"
                         value={draftAi.model}
                         onChange={(e) => setDraftAi({ ...draftAi, model: e.target.value })}
-                        placeholder="contoh: qwen2.5-coder"
+                        placeholder={
+                          draftAi.provider === 'gemini'
+                            ? 'contoh: gemini-4-hydrogen'
+                            : 'contoh: qwen2.5-coder'
+                        }
                         className="w-full px-3 py-2 text-xs font-mono-tabular rounded-lg border outline-none"
                         style={{
                           backgroundColor: 'var(--surface-subtle)',
@@ -1158,76 +1379,131 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
                           color: 'var(--text-primary)',
                         }}
                       />
-                      <div className="flex flex-wrap gap-1">
-                        {LOCAL_MODEL_SUGGESTIONS.map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setDraftAi({ ...draftAi, model: m })}
-                            className="px-2 py-0.5 rounded border text-[10px] font-mono-tabular hover:opacity-80 cursor-pointer"
-                            style={{
-                              backgroundColor: 'var(--surface-subtle)',
-                              borderColor: 'var(--border-hairline)',
-                              color: 'var(--text-secondary)',
-                            }}
-                          >
-                            {m}
-                          </button>
-                        ))}
-                      </div>
+                      {draftAi.provider === 'ollama' && (
+                        <div className="flex flex-wrap gap-1">
+                          {OLLAMA_MODEL_SUGGESTIONS.map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => setDraftAi({ ...draftAi, model: m })}
+                              className="px-2 py-0.5 rounded border text-[10px] font-mono-tabular hover:opacity-80 cursor-pointer"
+                              style={{
+                                backgroundColor: 'var(--surface-subtle)',
+                                borderColor: 'var(--border-hairline)',
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
 
-                {draftAi.provider === 'gemini' ? (
-                  <div className="space-y-1.5">
-                    <label
-                      htmlFor="ai-resp-lang"
-                      className="block text-xs font-semibold"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      Bahasa Jawaban AI
-                    </label>
-                    <select
-                      id="ai-resp-lang"
-                      value={draftAi.responseLanguage || 'auto'}
-                      onChange={(e) =>
-                        setDraftAi({
-                          ...draftAi,
-                          responseLanguage: e.target.value as AppLanguage | 'auto',
-                        })
-                      }
-                      className="w-full px-3 py-2 text-xs font-medium rounded-lg border outline-none cursor-pointer"
-                      style={{
-                        backgroundColor: 'var(--surface-subtle)',
-                        borderColor: 'var(--border-hairline)',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      <option value="auto">Ikuti Bahasa Antarmuka</option>
-                      {LANGUAGE_OPTIONS.map((opt) => (
-                        <option key={opt.code} value={opt.code}>
-                          {opt.label}
-                        </option>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ai-baseurl-field"
+                    className="block text-xs font-semibold"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {draftAi.provider === 'gemini'
+                      ? 'Base URL / Gateway Proxy (Opsional)'
+                      : 'Base URL Server'}
+                  </label>
+                  <input
+                    id="ai-baseurl-field"
+                    type="url"
+                    value={draftAi.baseUrl || ''}
+                    onChange={(e) => setDraftAi({ ...draftAi, baseUrl: e.target.value })}
+                    placeholder={
+                      draftAi.provider === 'gemini'
+                        ? 'Kosongkan untuk endpoint resmi Google Gemini'
+                        : draftAi.provider === 'ollama'
+                          ? 'http://localhost:11434/v1'
+                          : 'https://openrouter.ai/api/v1'
+                    }
+                    className="w-full px-3 py-2 text-xs font-mono-tabular rounded-lg border outline-none"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                  {draftAi.provider === 'ollama' && (
+                    <div className="flex flex-wrap gap-1">
+                      {['http://localhost:11434/v1', 'http://127.0.0.1:11434/v1'].map((url) => (
+                        <button
+                          key={url}
+                          type="button"
+                          onClick={() => setDraftAi({ ...draftAi, baseUrl: url })}
+                          className="px-2 py-0.5 rounded border text-[10px] font-mono-tabular hover:opacity-80 cursor-pointer"
+                          style={{
+                            backgroundColor: 'var(--surface-subtle)',
+                            borderColor: 'var(--border-hairline)',
+                            color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {url}
+                        </button>
                       ))}
-                    </select>
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Endpoint Path + Language + Timeout + Max Tokens */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="space-y-1.5 sm:col-span-2 lg:col-span-1">
+                  <label
+                    htmlFor="ai-resp-lang"
+                    className="block text-xs font-semibold"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Bahasa Jawaban AI
+                  </label>
+                  <select
+                    id="ai-resp-lang"
+                    value={draftAi.responseLanguage || 'auto'}
+                    onChange={(e) =>
+                      setDraftAi({
+                        ...draftAi,
+                        responseLanguage: e.target.value as AppLanguage | 'auto',
+                      })
+                    }
+                    className="w-full px-2.5 py-2 text-xs font-medium rounded-lg border outline-none cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    <option value="auto">Ikuti UI</option>
+                    {LANGUAGE_OPTIONS.map((opt) => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {draftAi.provider !== 'gemini' && (
+                  <div className="space-y-1.5 sm:col-span-2 lg:col-span-1">
                     <label
-                      htmlFor="ai-baseurl-field"
+                      htmlFor="ai-endpoint-path"
                       className="block text-xs font-semibold"
                       style={{ color: 'var(--text-secondary)' }}
                     >
-                      Base URL Server
+                      Endpoint Path
                     </label>
                     <input
-                      id="ai-baseurl-field"
-                      type="url"
-                      value={draftAi.baseUrl || ''}
-                      onChange={(e) => setDraftAi({ ...draftAi, baseUrl: e.target.value })}
-                      placeholder="http://localhost:11434/v1"
-                      className="w-full px-3 py-2 text-xs font-mono-tabular rounded-lg border outline-none"
+                      id="ai-endpoint-path"
+                      type="text"
+                      value={draftAi.endpointPath || '/chat/completions'}
+                      onChange={(e) => setDraftAi({ ...draftAi, endpointPath: e.target.value })}
+                      placeholder="/chat/completions"
+                      className="w-full px-2.5 py-2 text-xs font-mono-tabular rounded-lg border outline-none"
                       style={{
                         backgroundColor: 'var(--surface-subtle)',
                         borderColor: 'var(--border-hairline)',
@@ -1236,51 +1512,273 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
                     />
                   </div>
                 )}
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ai-timeout-sec"
+                    className="block text-xs font-semibold"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Timeout (detik)
+                  </label>
+                  <input
+                    id="ai-timeout-sec"
+                    type="number"
+                    min={5}
+                    max={120}
+                    value={draftAi.timeoutSec ?? 45}
+                    onChange={(e) =>
+                      setDraftAi({
+                        ...draftAi,
+                        timeoutSec: Math.min(120, Math.max(5, Number(e.target.value) || 45)),
+                      })
+                    }
+                    className="w-full px-2.5 py-2 text-xs font-mono-tabular rounded-lg border outline-none"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ai-max-tokens"
+                    className="block text-xs font-semibold"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Max Tokens
+                  </label>
+                  <input
+                    id="ai-max-tokens"
+                    type="number"
+                    min={128}
+                    max={16384}
+                    step={128}
+                    value={draftAi.maxTokens ?? 2048}
+                    onChange={(e) =>
+                      setDraftAi({
+                        ...draftAi,
+                        maxTokens: Math.min(16384, Math.max(128, Number(e.target.value) || 2048)),
+                      })
+                    }
+                    className="w-full px-2.5 py-2 text-xs font-mono-tabular rounded-lg border outline-none"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border-hairline)',
+                      color: 'var(--text-primary)',
+                    }}
+                  />
+                </div>
               </div>
 
-              {/* Temperature */}
-              <div className="space-y-2">
-                <span
+              {/* Thinking Level (Gemini) vs Temperature (Ollama / OpenAI-Compat) */}
+              {draftAi.provider === 'gemini' ? (
+                <div className="space-y-2">
+                  <span
+                    className="block text-xs font-semibold"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    Tingkat Penalaran (Thinking Level)
+                  </span>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {(
+                      [
+                        { id: 'minimal', label: 'Minimal', desc: 'Tercepat (Helium/Lite)' },
+                        { id: 'low', label: 'Rendah', desc: 'Hemat latensi' },
+                        { id: 'medium', label: 'Seimbang', desc: 'Ideal untuk SQL/ERD' },
+                        { id: 'high', label: 'Mendalam', desc: 'Analisis kompleks' },
+                      ] as { id: AiThinkingLevel; label: string; desc: string }[]
+                    ).map((lvl) => {
+                      const active = (draftAi.thinkingLevel || 'medium') === lvl.id;
+                      return (
+                        <button
+                          key={lvl.id}
+                          type="button"
+                          onClick={() => setDraftAi({ ...draftAi, thinkingLevel: lvl.id })}
+                          className="p-2.5 rounded-lg border text-left cursor-pointer"
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--accent-soft)'
+                              : 'var(--surface-subtle)',
+                            borderColor: active
+                              ? 'var(--accent-primary)'
+                              : 'var(--border-hairline)',
+                          }}
+                        >
+                          <div
+                            className="text-xs font-semibold"
+                            style={{ color: active ? 'var(--accent-text)' : 'var(--text-primary)' }}
+                          >
+                            {lvl.label}
+                          </div>
+                          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {lvl.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      Gaya Respons AI (Temperature)
+                    </span>
+                    <span className="font-mono-tabular" style={{ color: 'var(--text-muted)' }}>
+                      {draftAi.temperature.toFixed(1)}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {[
+                      { value: 0.2, label: 'Presisi (0.2)', desc: 'Fokus sintaks akurat' },
+                      { value: 0.5, label: 'Seimbang (0.5)', desc: 'Ideal untuk SQL & ERD' },
+                      { value: 0.8, label: 'Kreatif (0.8)', desc: 'Eksplorasi ide proyek' },
+                    ].map((opt) => {
+                      const active = Math.abs(draftAi.temperature - opt.value) < 0.05;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setDraftAi({ ...draftAi, temperature: opt.value })}
+                          className="p-2.5 rounded-lg border text-left cursor-pointer"
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--accent-soft)'
+                              : 'var(--surface-subtle)',
+                            borderColor: active
+                              ? 'var(--accent-primary)'
+                              : 'var(--border-hairline)',
+                          }}
+                        >
+                          <div
+                            className="text-xs font-semibold"
+                            style={{ color: active ? 'var(--accent-text)' : 'var(--text-primary)' }}
+                          >
+                            {opt.label}
+                          </div>
+                          <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                            {opt.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Custom System Prompt */}
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="ai-system-prompt"
                   className="block text-xs font-semibold"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Gaya Respons AI (Temperature)
-                </span>
-                <div className="grid grid-cols-3 gap-2">
-                  {[
-                    { value: 0.2, label: 'Presisi (0.2)', desc: 'Fokus sintaks akurat' },
-                    { value: 0.5, label: 'Seimbang (0.5)', desc: 'Ideal untuk SQL & ERD' },
-                    { value: 0.8, label: 'Kreatif (0.8)', desc: 'Eksplorasi ide proyek' },
-                  ].map((opt) => {
-                    const active = Math.abs(draftAi.temperature - opt.value) < 0.05;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setDraftAi({ ...draftAi, temperature: opt.value })}
-                        className="p-2.5 rounded-lg border text-left cursor-pointer"
-                        style={{
-                          backgroundColor: active
-                            ? 'var(--accent-soft)'
-                            : 'var(--surface-subtle)',
-                          borderColor: active
-                            ? 'var(--accent-primary)'
-                            : 'var(--border-hairline)',
-                        }}
-                      >
-                        <div
-                          className="text-xs font-semibold"
-                          style={{ color: active ? 'var(--accent-text)' : 'var(--text-primary)' }}
-                        >
-                          {opt.label}
-                        </div>
-                        <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
-                          {opt.desc}
-                        </div>
-                      </button>
-                    );
-                  })}
+                  Instruksi Sistem Kustom (Opsional)
+                </label>
+                <textarea
+                  id="ai-system-prompt"
+                  rows={2}
+                  value={draftAi.systemPrompt || ''}
+                  onChange={(e) => setDraftAi({ ...draftAi, systemPrompt: e.target.value })}
+                  placeholder="Contoh: Gunakan konvensi snake_case, selalu tambahkan LIMIT 50 untuk SELECT, dan jelaskan index yang disarankan."
+                  className="w-full px-3 py-2 text-xs rounded-lg border outline-none resize-y"
+                  style={{
+                    backgroundColor: 'var(--surface-subtle)',
+                    borderColor: 'var(--border-hairline)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+              </div>
+
+              {/* Test Connection Row */}
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={testingAi}
+                    onClick={() => void handleTestAiConnection()}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border text-xs font-semibold hover:opacity-90 disabled:opacity-60 cursor-pointer"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--accent-primary)',
+                      color: 'var(--accent-text)',
+                    }}
+                  >
+                    {testingAi ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <PlugZap className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {testingAi ? 'Menguji Koneksi...' : 'Tes Koneksi & Cek Model AI'}
+                    </span>
+                  </button>
+
+                  {aiTestResult && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 text-xs font-medium ${
+                        aiTestResult.ok
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {aiTestResult.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>
+                        {aiTestResult.message}
+                        {typeof aiTestResult.latencyMs === 'number'
+                          ? ` (${aiTestResult.latencyMs} ms)`
+                          : ''}
+                      </span>
+                    </span>
+                  )}
                 </div>
+
+                {aiTestResult?.availableModels && aiTestResult.availableModels.length > 0 && (
+                  <div
+                    className="p-3 rounded-lg border space-y-1.5"
+                    style={{
+                      backgroundColor: 'var(--surface-subtle)',
+                      borderColor: 'var(--border-hairline)',
+                    }}
+                  >
+                    <div className="text-[11px] font-semibold" style={{ color: 'var(--text-secondary)' }}>
+                      Model Terdeteksi di Server (klik untuk pilih):
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {aiTestResult.availableModels.map((modelName) => (
+                        <button
+                          key={modelName}
+                          type="button"
+                          onClick={() => setDraftAi({ ...draftAi, model: modelName })}
+                          className="px-2 py-0.5 rounded border text-[10px] font-mono-tabular hover:opacity-85 cursor-pointer"
+                          style={{
+                            backgroundColor:
+                              draftAi.model === modelName
+                                ? 'var(--accent-soft)'
+                                : 'var(--surface-panel)',
+                            borderColor:
+                              draftAi.model === modelName
+                                ? 'var(--accent-primary)'
+                                : 'var(--border-hairline)',
+                            color:
+                              draftAi.model === modelName
+                                ? 'var(--accent-text)'
+                                : 'var(--text-secondary)',
+                          }}
+                        >
+                          {modelName}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Security Notice (No client API key UI) */}
@@ -1299,8 +1797,10 @@ export const SetupConfigWizard: React.FC<SetupConfigWizardProps> = ({
                 <span>
                   Seluruh permintaan AI diproses melalui proxy server. Kredensial API Gemini (
                   <code>GEMINI_API_KEY</code>) maupun provider kompatibel (
-                  <code>AI_PROVIDER_API_KEY</code>) dikelola secara aman di environment/Secrets
-                  server.
+                  <code>AI_PROVIDER_API_KEY</code>, <code>OPENROUTER_API_KEY</code>,{' '}
+                  <code>GROQ_API_KEY</code>, <code>DEEPSEEK_API_KEY</code>,{' '}
+                  <code>OPENAI_API_KEY</code>) dikelola di file <code>.env</code> atau panel{' '}
+                  <strong>Settings &gt; Secrets</strong> server.
                 </span>
               </div>
             </div>

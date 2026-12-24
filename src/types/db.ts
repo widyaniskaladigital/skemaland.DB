@@ -83,11 +83,18 @@ export interface ThemeConfig {
 
 export type AiProviderId = 'gemini' | 'ollama' | 'openai_compat';
 
+export type AiThinkingLevel = 'minimal' | 'low' | 'medium' | 'high';
+
 export interface AiProviderConfig {
   provider: AiProviderId;
   model: string;
   baseUrl?: string;
+  endpointPath?: string;
   temperature: number;
+  thinkingLevel?: AiThinkingLevel;
+  maxTokens?: number;
+  timeoutSec?: number;
+  systemPrompt?: string;
   responseLanguage?: AppLanguage | 'auto';
 }
 
